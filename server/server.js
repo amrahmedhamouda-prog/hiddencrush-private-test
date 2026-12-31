@@ -586,7 +586,7 @@ const routes = {
   'GET /health': () => ({ ok: true, service: 'hiddencrush', version: VERSION, billingEnabled: BILLING_ENABLED, adultOnly: true, fcmConfigured: FCM.configured, fcmProjectId: FCM.projectId || null,
     persistence: d1.configured ? 'cloudflare-d1' : process.env.HIDDENCRUSH_PERSISTENT === '1' ? 'persistent' : 'ephemeral-free-tier',
     moderationQueue: true, moderationWebhook: /^https:\/\//.test(process.env.MODERATION_WEBHOOK_URL || ''),
-    translation: 'simplytranslate+mymemory-free' }),
+    translation: 'simplytranslate+mymemory-free', d1Error: d1.lastError }),
   'GET /plans': () => PLANS,
 
   'POST /auth/register': (b) => {
