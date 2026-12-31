@@ -575,7 +575,7 @@ const routes = {
   'GET /health': () => ({ ok: true, service: 'hiddencrush', version: VERSION, billingEnabled: BILLING_ENABLED, adultOnly: true, fcmConfigured: FCM.configured, fcmProjectId: FCM.projectId || null,
     persistence: process.env.HIDDENCRUSH_PERSISTENT === '1' ? 'persistent' : 'ephemeral-free-tier',
     moderationQueue: true, moderationWebhook: /^https:\/\//.test(process.env.MODERATION_WEBHOOK_URL || ''),
-    translation: 'mymemory-free' }),
+    translation: 'simplytranslate+mymemory-free' }),
   'GET /plans': () => PLANS,
 
   'POST /auth/register': (b) => {
@@ -1114,20 +1114,32 @@ if(!u.passes.includes(otherId))u.passes.push(otherId);
     const key = target + ':' + text;
     global.__tr = global.__tr || new Map();
     if (global.__tr.has(key)) return { translated: global.__tr.get(key), cached: true };
-    const email = process.env.TRANSLATE_EMAIL ? '&de=' + encodeURIComponent(process.env.TRANSLATE_EMAIL) : '';
-    let j = null;
+    // Free providers, chained: SimplyTranslate (Iciba engine) first —
+    // verified working 2026-12-31 — MyMemory as fallback (its anonymous
+    // quota is per-IP and often exhausted on shared hosting).
+    let out = null;
     try {
-      const r = await fetch('https://api.mymemory.translated.net/get?q=' + encodeURIComponent(text) +
-        '&langpair=' + encodeURIComponent('autodetect|' + target) + email,
+      const r = await fetch('https://simplytranslate.org/api/translate/?engine=iciba&from=auto&to=' +
+        encodeURIComponent(target) + '&text=' + encodeURIComponent(text),
         { signal: AbortSignal.timeout(10000) });
-      j = await r.json().catch(() => null);
-    } catch { j = null; }
-    const out = j && j.responseData && j.responseData.translatedText;
-    if (!out || /MYMEMORY WARNING|INVALID|QUERY LENGTH/i.test(out))
-      throw [503, 'الترجمة غير متاحة الآن (حد الخدمة المجانية). حاول لاحقًا.'];
+      const j = await r.json().catch(() => null);
+      if (j && j.translated_text) out = j.translated_text;
+    } catch {}
+    if (!out) {
+      const email = process.env.TRANSLATE_EMAIL ? '&de=' + encodeURIComponent(process.env.TRANSLATE_EMAIL) : '';
+      try {
+        const r = await fetch('https://api.mymemory.translated.net/get?q=' + encodeURIComponent(text) +
+          '&langpair=' + encodeURIComponent('autodetect|' + target) + email,
+          { signal: AbortSignal.timeout(10000) });
+        const j = await r.json().catch(() => null);
+        const t = j && j.responseData && j.responseData.translatedText;
+        if (t && !/MYMEMORY WARNING|INVALID|QUERY LENGTH/i.test(t)) out = t;
+      } catch {}
+    }
+    if (!out) throw [503, 'الترجمة غير متاحة الآن (حد الخدمة المجانية). حاول لاحقًا.'];
     if (global.__tr.size > 500) global.__tr.clear();
     global.__tr.set(key, out);
-    return { translated: out, provider: 'MyMemory' };
+    return { translated: out, provider: 'free' };
   },
   'POST /plus-interest': (b, u) => { u.plusInterest = true;
     u.plusPlan = String(b.plan || '').slice(0, 40); save(); return { ok: true }; },
