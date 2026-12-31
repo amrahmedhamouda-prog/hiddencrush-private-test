@@ -1,0 +1,9 @@
+{
+ "name": "hiddencrush",
+ "version": "0.2.0",
+ "private": true,
+ "scripts": {
+  "start": "node server/server.js",
+  "test": "node tests/test.js"
+ }
+}

@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: hiddencrush-private-test
+    env: node
+    plan: free
+    buildCommand: "true"
+    startCommand: node server/server.js
+    envVars:
+      - key: PLAY_BILLING_ENABLED
+        value: "0"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: PLAY_PACKAGE_NAME
+        value: app.hiddencrush.dating
+      # Data file on Render free tier is ephemeral; move to a persistent
+      # disk / managed DB before any public launch.
+      - key: HIDDENCRUSH_DATA
+        value: /tmp/hiddencrush-data.json

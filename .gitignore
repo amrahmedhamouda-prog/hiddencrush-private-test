@@ -1,0 +1,8 @@
+node_modules/
+release-signing/
+*.apk
+*.aab
+*.idsig
+*.keystore
+.env
+*.env
