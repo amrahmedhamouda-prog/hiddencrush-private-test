@@ -3,7 +3,7 @@
 const { spawn } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
 const assert = require('assert');
-const { filterText, PLANS, SWIPE_LIMIT, STICKERS, REACTIONS, validLocation } = require('../server/server.js');
+const { filterText, PLANS, SWIPE_LIMIT, STICKERS, REACTIONS, validLocation, validGifUrl } = require('../server/server.js');
 const crypto = require('crypto');
 
 let passed = 0;
@@ -32,6 +32,16 @@ ok('reactions whitelist', REACTIONS.length === 7 && REACTIONS.includes('❤️')
 ok('validLocation ranges', validLocation({lat:0,lng:0}) && validLocation({lat:-90,lng:180}) &&
   !validLocation({lat:90.1,lng:0}) && !validLocation({lat:0,lng:-180.1}) &&
   !validLocation({lat:'21',lng:39}) && !validLocation({lat:NaN,lng:0}) && !validLocation(null));
+ok('gifUrl allowlist gifsnap+giphy', validGifUrl('https://media.gifsnap.com/gifs/abc.gif') &&
+  validGifUrl('https://media.gifsnap.com/gifs/abc.webp') &&
+  validGifUrl('https://media1.giphy.com/media/x/200w.webp?cid=abc'));
+ok('gifUrl rejects evil hosts/schemes/paths', !validGifUrl('https://evil.com/x.gif') &&
+  !validGifUrl('javascript:alert(1)') && !validGifUrl('http://media.gifsnap.com/gifs/a.gif') &&
+  !validGifUrl('https://media.gifsnap.com.evil.com/a.gif') &&
+  !validGifUrl('https://media.gifsnap.com/page.html') &&
+  !validGifUrl('https://user:pass@media.gifsnap.com/a.gif') &&
+  !validGifUrl('data:image/gif;base64,R0lGODlh') && !validGifUrl(null) &&
+  !validGifUrl('https://media.gifsnap.com/' + 'a'.repeat(600) + '.gif'));
 ok('plans placeholder SAR', PLANS.placeholder && PLANS.currency === 'SAR' && PLANS.plus.weekly === 54.99 && PLANS.plus.monthly === 139.99 && PLANS.plus.quarterly === 349.99 && PLANS.plus.semiannual === 599.99 && PLANS.shuffleBoost.short === 29.99 && PLANS.shuffleBoost.minutes30 === 59.99 && PLANS.storyPromote === 24.99);
 
 async function main() {
@@ -100,6 +110,13 @@ async function main() {
     ok('chat photo', s === 200);
     [s] = await call('/threads/message', { threadId, kind: 'gif', media: 'data:image/gif;base64,R0lGODlh' }, A.token);
     ok('chat gif', s === 200);
+    const gifUrl = 'https://media.gifsnap.com/gifs/test-laugh.gif';
+    [s, j] = await call('/threads/message', { threadId, kind: 'gif', gifUrl }, B.token);
+    ok('chat gif by URL stored', s === 200 && j.thread.messages.some(m => m.kind === 'gif' && m.gifUrl === gifUrl && !m.media));
+    [s] = await call('/threads/message', { threadId, kind: 'gif', gifUrl: 'https://evil.com/x.gif' }, A.token);
+    ok('chat gif evil URL rejected', s === 400);
+    [s] = await call('/threads/message', { threadId, kind: 'gif', gifUrl: 'javascript:alert(1)' }, A.token);
+    ok('chat gif javascript: rejected', s === 400);
     [s] = await call('/threads/message', { threadId, kind: 'voice', media: 'data:audio/webm;base64,GkXf' }, B.token);
     ok('chat voice', s === 200);
     [s] = await call('/threads/message', { threadId, kind: 'video', media: 'data:video/mp4;base64,AAAA' }, A.token);
@@ -562,10 +579,18 @@ async function main() {
     ok('hidden profile leaves discover',!j.profiles.some(x=>x.id===Sx1.user.id));
     await call('/profile',{visible:true},Sx1.token);
     const gif='data:image/gif;base64,R0lGODlhAQABAAAAACw=';
-    [s,j]=await call('/intro',{userId:Sx2.user.id,kind:'gif',media:gif,text:''},Sx1.token);
-    ok('gif intro accepted',s===200);
+    const introGifUrl='https://media.gifsnap.com/gifs/intro-wave.webp';
+    [s,j]=await call('/intro',{userId:Sx2.user.id,kind:'gif',gifUrl:introGifUrl,text:''},Sx1.token);
+    ok('gif intro by URL accepted',s===200);
     [s,j]=await call('/matches',null,Sx2.token);
-    ok('gif intro delivered with media',j.intros.some(x=>x.kind==='gif'&&x.media===gif));
+    ok('gif intro delivered with gifUrl',j.intros.some(x=>x.kind==='gif'&&x.gifUrl===introGifUrl));
+    const Sx3=(await call('/auth/register',{adult:true,alias:'ليلى قاعدة',age:27,gender:'female',seeking:'male'}))[1];
+    [s]=await call('/intro',{userId:Sx2.user.id,kind:'gif',gifUrl:'https://evil.com/x.gif',text:''},Sx3.token);
+    ok('gif intro evil URL rejected',s===400);
+    [s,j]=await call('/intro',{userId:Sx2.user.id,kind:'gif',media:gif,text:''},Sx3.token);
+    ok('gif intro base64 still accepted',s===200);
+    [s,j]=await call('/matches',null,Sx2.token);
+    ok('gif intro base64 delivered',j.intros.some(x=>x.kind==='gif'&&x.media===gif));
 
     const home = await (await fetch(base + '/')).text();
     const jsName=(home.match(/assets\/(index-[^"]+\.js)/)||[])[1];
@@ -587,16 +612,12 @@ async function main() {
     ok('swipe+intro+superlike UI text',bundle.includes('Super Like')&&bundle.includes('سوايب'));
     ok('chat media UI bundle',bundle.includes('getCurrentPosition')&&bundle.includes('openstreetmap.org'));
     ok('login addition for returning users',bundle.includes('تسجيل الدخول'));
-    const gifNames=['heart-34c0jr1f','laugh-edssdbvk','wave-kt536am8','applause-5zkvtcvc',
-      'coffee-gabhvwnc','fire-0zz1g2n0','star-vf79ayg2','flower-v66cye16'];
-    let gifsOk=true;
-    for(const n of gifNames){
-      const r=await fetch(base+'/assets/'+n+'.gif');
-      const buf=Buffer.from(await r.arrayBuffer());
-      if(r.status!==200||!(r.headers.get('content-type')||'').startsWith('image/gif')||
-        buf.slice(0,6).toString()!=='GIF89a'||buf.length<5000) gifsOk=false;
-    }
-    ok('all 8 reaction gifs served image/gif GIF89a',gifsOk);
+    ok('gif picker in bundle (GifSnap search+trending, no local pack)',
+      bundle.includes('gifsnap.com/api/v1/gifs/search') &&
+      bundle.includes('gifsnap.com/api/v1/gifs/trending') &&
+      bundle.includes('GIFs via GifSnap') && !bundle.includes('heart-34c0jr1f'));
+    const oldGif = await fetch(base + '/assets/heart-34c0jr1f.gif');
+    ok('old reaction gif pack no longer served', oldGif.status === 404);
     ok('no legacy simplified UI',!home.includes('tab-discover')&&!bundle.includes('emojiPanel'));
     console.log(`\n${passed} tests passed`);
   } finally { srv.kill(); }

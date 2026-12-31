@@ -7,7 +7,6 @@
 'use strict';
 const http = require('http'), fs = require('fs'), path = require('path');
 const crypto = require('crypto');
-const GIF_PACK = require('./gif-pack'); // embedded base64 reaction GIFs
 
 const PORT = process.env.PORT || 8788;
 const DATA_FILE = process.env.HIDDENCRUSH_DATA || path.join(__dirname, 'data.json');
@@ -103,12 +102,14 @@ const INTEREST_CANON = { 'سفر':'travel','Travel':'travel','قراءة':'books
   'فن':'art','Art':'art','ألعاب':'gaming','Games':'gaming' };
 const canonInterest = i => INTEREST_CANON[i] || i;
 const MEDIA = {
-  image: { re: /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/, max: 900000 },
-  gif:   { re: /^data:image\/gif;base64,[A-Za-z0-9+/=]+$/, max: 1500000 },
-  voice: { re: /^data:audio\/(webm|ogg|mp4|mpeg|wav|x-m4a|aac)(;codecs=[a-z0-9]+)?;base64,[A-Za-z0-9+/=]+$/i, max: 1500000 },
-  video: { re: /^data:video\/(mp4|webm|quicktime);base64,[A-Za-z0-9+/=]+$/, max: 4500000 },
+  // Caps are data-URL chars (~4/3 of file bytes); client limits match these:
+  // image ~1.35MB, gif ~3.1MB, voice ~1.5MB, video/file ~6.7MB.
+  image: { re: /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/, max: 1800000 },
+  gif:   { re: /^data:image\/gif;base64,[A-Za-z0-9+/=]+$/, max: 4200000 },
+  voice: { re: /^data:audio\/(webm|ogg|mp4|mpeg|wav|x-m4a|aac)(;codecs=[a-z0-9]+)?;base64,[A-Za-z0-9+/=]+$/i, max: 2000000 },
+  video: { re: /^data:video\/(mp4|webm|quicktime);base64,[A-Za-z0-9+/=]+$/, max: 9000000 },
   // Documents only (no HTML/SVG/scripts/executables); download-only in client.
-  file:  { re: /^data:(application\/pdf|text\/plain|text\/csv|application\/rtf|application\/msword|application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.document|application\/vnd\.ms-excel|application\/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet|application\/vnd\.ms-powerpoint|application\/vnd\.openxmlformats-officedocument\.presentationml\.presentation|application\/zip);base64,[A-Za-z0-9+/=]+$/, max: 4500000 },
+  file:  { re: /^data:(application\/pdf|text\/plain|text\/csv|application\/rtf|application\/msword|application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.document|application\/vnd\.ms-excel|application\/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet|application\/vnd\.ms-powerpoint|application\/vnd\.openxmlformats-officedocument\.presentationml\.presentation|application\/zip);base64,[A-Za-z0-9+/=]+$/, max: 9000000 },
 };
 // MIME -> allowed extensions; the stored name must match the declared type.
 const FILE_EXTS = {
@@ -133,6 +134,17 @@ const cleanFileName = (name, media) => {
 const validMedia = (kind, data) => {
   const m = MEDIA[kind];
   return !!(m && typeof data === 'string' && data.length <= m.max && m.re.test(data));
+};
+// GIFs picked from the in-chat GifSnap picker are sent by URL reference
+// (no base64 copy). Only https media hosts we actually serve from the
+// picker are allowed, image path only, no credentials/query tricks.
+const validGifUrl = v => {
+  if (typeof v !== 'string' || v.length > 500) return false;
+  let u; try { u = new URL(v); } catch { return false; }
+  if (u.protocol !== 'https:' || u.username || u.password) return false;
+  const hostOk = u.hostname === 'media.gifsnap.com' ||
+    /^media\d*\.giphy\.com$/.test(u.hostname);
+  return hostOk && /\.(gif|webp)$/i.test(u.pathname);
 };
 // Curated sticker pack: clients send only the id, never arbitrary media/text.
 const STICKERS = [
@@ -442,7 +454,7 @@ function ensureThread(a, b) {
   // Seed any pre-match intro message(s) as the first chat message(s), once.
   for (const x of db.intros) {
     if (!x.seeded && ((x.from === a && x.to === b) || (x.from === b && x.to === a))) {
-      t.messages.push({ id: x.id, from: x.from, kind: x.kind === 'gif' ? 'gif' : 'text', text: x.text, media: x.media || null, at: x.at, intro: true });
+      t.messages.push({ id: x.id, from: x.from, kind: x.kind === 'gif' ? 'gif' : 'text', text: x.text, media: x.media || null, gifUrl: x.gifUrl || null, at: x.at, intro: true });
       x.seeded = true;
     }
   }
@@ -721,7 +733,8 @@ const routes = {
     if (other.introsEnabled===false) throw [403,'هذا المستخدم لا يستقبل رسائل تعارف.'];
     if (other.introsCompleteOnly && !completeProfile(u)) throw [403,'هذا المستخدم يستقبل رسائل التعارف من الملفات المكتملة فقط. أكمل صورتك ونبذتك وسؤال المحادثة.'];
     const isGif = b.kind === 'gif';
-    if (isGif && !validMedia('gif', b.media)) throw [400, 'GIF غير صالح أو كبير.'];
+    const gifUrl = isGif && validGifUrl(b.gifUrl) ? b.gifUrl : null;
+    if (isGif && !gifUrl && !validMedia('gif', b.media)) throw [400, 'GIF غير صالح أو كبير.'];
     const text = String(b.text || '').trim();
     if (!text && !isGif) throw [400, 'اكتب الرسالة أولًا.'];
     const bad = filterText(text); if (bad) throw [400, bad];
@@ -732,7 +745,7 @@ const routes = {
     if (db.intros.some(x => x.from === u.id && x.to === other.id))
       throw [409, 'أرسلت رسالتك الوحيدة قبل التطابق بالفعل.'];
     const swipe = consumeSwipe(u, other.id); // 💬 intro counts as one swipe (free if already swiped on them)
-    const intro = { id: id(), from: u.id, to: other.id, text: text.slice(0, 500), kind: isGif ? 'gif' : 'text', media: isGif ? b.media : null, storyId: b.storyId || null, context:String(b.context||'').slice(0,160), at: now(), seeded: false };
+    const intro = { id: id(), from: u.id, to: other.id, text: text.slice(0, 500), kind: isGif ? 'gif' : 'text', media: isGif && !gifUrl ? b.media : null, gifUrl, storyId: b.storyId || null, context:String(b.context||'').slice(0,160), at: now(), seeded: false };
     db.intros.push(intro);
     if (!u.likes.includes(other.id)) u.likes.push(other.id);
     u.passes = u.passes.filter(x => x !== other.id);
@@ -768,7 +781,7 @@ const routes = {
     .map(x => {const t=ensureThread(u.id,x.id);const vis=t.messages.filter(m=>!(m.deletedFor||[]).includes(u.id));const last=vis[vis.length-1];return { profile: pubProfile(x, u), threadId:t.id,lastMessage:last?{text:msgPreview(last,u),at:last.at,mine:last.from===u.id}:null,unread:vis.filter(m=>!m.deletedEveryone&&m.from!==u.id&&m.at>((t.reads||{})[u.id]||0)).length };}),
     intros: db.intros.filter(x => x.to === u.id && db.users[x.from] &&
       !matched(u.id, x.from) && !blockedEither(u.id, x.from) && !u.passes.includes(x.from) && !db.users[x.from].suspended)
-      .map(x => {const m=maskWords(x.text,u,false);return { id: x.id, profile: pubProfile(db.users[x.from], u), text:m.text,kind:x.kind||'text',media:x.media||null,storyId:x.storyId||null,filtered:m.filtered,original:m.filtered?m.original:undefined,context:x.context||'', at: x.at };}) }),
+      .map(x => {const m=maskWords(x.text,u,false);return { id: x.id, profile: pubProfile(db.users[x.from], u), text:m.text,kind:x.kind||'text',media:x.media||null,gifUrl:x.gifUrl||null,storyId:x.storyId||null,filtered:m.filtered,original:m.filtered?m.original:undefined,context:x.context||'', at: x.at };}) }),
 
   'GET /threads': (b, u) => ({ threads: Object.values(db.threads)
     .filter(t => t.members.includes(u.id) && matched(t.members[0], t.members[1]) && !db.users[t.members.find(m=>m!==u.id)]?.suspended &&
@@ -780,7 +793,9 @@ const routes = {
     const kind = b.kind && b.kind !== 'text' ? b.kind : 'text';
     if (!['text','voice','image','gif','video','file','sticker','location'].includes(kind))
       throw [400, 'نوع رسالة غير صالح.'];
-    if (MEDIA[kind] && !validMedia(kind, b.media)) throw [400, 'وسائط غير صالحة أو كبيرة جدًا.'];
+    const gifUrl = kind === 'gif' && validGifUrl(b.gifUrl) ? b.gifUrl : null;
+    if (kind === 'gif' && b.gifUrl && !gifUrl) throw [400, 'GIF غير صالح.'];
+    if (MEDIA[kind] && !gifUrl && !validMedia(kind, b.media)) throw [400, 'وسائط غير صالحة أو كبيرة جدًا.'];
     if (kind === 'text' && !String(b.text || '').trim()) throw [400, 'اكتب الرسالة أولًا.'];
     const bad = filterText(b.text); if (bad) throw [400, bad];
     let stickerId = null, location = null, fileName = null, fileSize = null;
@@ -809,7 +824,7 @@ const routes = {
     }
     const msg = { id: id(), from: u.id, kind,
       text: String(b.text || '').slice(0, 1000),
-      media: MEDIA[kind] ? b.media : null, stickerId, location, fileName, fileSize, replyToId,
+      media: MEDIA[kind] && !gifUrl ? b.media : null, gifUrl, stickerId, location, fileName, fileSize, replyToId,
       reactions: [], deletedFor: [], at: now() };
     t.messages.push(msg);
     if (t.messages.length > 1000) t.messages = t.messages.slice(-1000);
@@ -846,7 +861,7 @@ const routes = {
     if (!m) throw [404, 'غير موجود.'];
     if (b.scope === 'everyone') {
       if (m.from !== u.id) throw [403, 'يمكنك حذف رسائلك أنت فقط للجميع.'];
-      m.deletedEveryone = true; m.text = ''; m.media = null;
+      m.deletedEveryone = true; m.text = ''; m.media = null; m.gifUrl = null;
       m.stickerId = null; m.location = null; m.fileName = null; m.fileSize = null; m.reactions = [];
     } else {
       m.deletedFor = m.deletedFor || [];
@@ -1066,7 +1081,7 @@ const server = http.createServer((req, res) => {
   const key = req.method + ' ' + url.pathname;
   const SEC = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store',
-    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'none'" };
+    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://media.gifsnap.com https://*.giphy.com; media-src 'self' data: blob: https://media.gifsnap.com https://*.giphy.com; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'none'" };
   const send = (code, obj) => {
     res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', ...SEC,
       'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Authorization,Content-Type,X-Admin-Token' });
@@ -1085,11 +1100,6 @@ const server = http.createServer((req, res) => {
     if (fs.existsSync(f) && types[path.extname(name)]) {
       res.writeHead(200, { 'Content-Type': types[path.extname(name)], ...SEC });
       return res.end(fs.readFileSync(f)); }
-    // Binary GIFs cannot ride the text-only snapshot push, so the reaction
-    // pack is embedded as base64 and served from memory when no file exists.
-    if (Object.hasOwn(GIF_PACK, name)) {
-      res.writeHead(200, { 'Content-Type': 'image/gif', ...SEC });
-      return res.end(Buffer.from(GIF_PACK[name], 'base64')); }
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', ...SEC });
     return res.end('not found');
   }
@@ -1137,4 +1147,4 @@ const server = http.createServer((req, res) => {
   });
 });
 if (require.main === module) server.listen(PORT, () => console.log('HiddenCrush on :' + PORT));
-module.exports = { server, filterText, PLANS, validMedia, validLocation, cleanFileName, FILE_EXTS, STICKERS, REACTIONS, SWIPE_LIMIT, SWIPE_WINDOW_MS, loadFcmConfig };
+module.exports = { server, filterText, PLANS, validMedia, validGifUrl, validLocation, cleanFileName, FILE_EXTS, STICKERS, REACTIONS, SWIPE_LIMIT, SWIPE_WINDOW_MS, loadFcmConfig };
