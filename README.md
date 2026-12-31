@@ -81,3 +81,5 @@ scam/money requests, explicit sexual solicitation), Languages settings
   for new personal accounts), age-verification policy review for target
   countries, moderation queue/admin, translations beyond ar/en.
 - Signing backup zip is in release-signing/ — keep private, never share.
+
+Persistence: Cloudflare D1 (kv_store) when HIDDENCRUSH_* D1 env vars are set; see render.yaml.
