@@ -12,8 +12,8 @@ services:
         value: "1"
       - key: PLAY_PACKAGE_NAME
         value: app.hiddencrush.dating
-      # Data file on Render free tier is ephemeral; move to a persistent
-      # disk / managed DB before any public launch.
+      # Persistent DB: Cloudflare D1 via REST API (env vars below).
+      # Without them the data file is on Render's ephemeral disk.
       # FCM HTTP v1 (Firebase project whisper-da51f). Provide the service
       # account EITHER as this env var (raw JSON or base64) OR as a Render
       # Secret File named firebase-service-account.json, which Render mounts
@@ -24,6 +24,16 @@ services:
         sync: false
       - key: HIDDENCRUSH_DATA
         value: /tmp/hiddencrush-data.json
+      # Cloudflare D1: create a D1 database for HiddenCrush (separate
+      # from Whisper's) and an API token with D1 Edit permission; the
+      # whole db JSON lives in kv_store['db']. Shared CLOUDFLARE_* /
+      # D1_DATABASE_ID names are accepted as fallback in code.
+      - key: HIDDENCRUSH_CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: HIDDENCRUSH_CLOUDFLARE_API_TOKEN
+        sync: false
+      - key: HIDDENCRUSH_D1_DATABASE_ID
+        sync: false
       # Moderation queue admin access (set a long random value in Render;
       # without it /admin/* stays locked). Optional webhook gets report/
       # media metadata only. TRANSLATE_EMAIL raises MyMemory free quota.

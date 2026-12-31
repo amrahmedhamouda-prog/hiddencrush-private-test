@@ -7,6 +7,7 @@
 'use strict';
 const http = require('http'), fs = require('fs'), path = require('path');
 const crypto = require('crypto');
+const { createD1Store } = require('./d1-store');
 
 const PORT = process.env.PORT || 8788;
 const DATA_FILE = process.env.HIDDENCRUSH_DATA || path.join(__dirname, 'data.json');
@@ -249,9 +250,19 @@ catch (e) { if (fs.existsSync(DATA_FILE)) {
   const bak = DATA_FILE + '.corrupt-' + Date.now();
   try { fs.renameSync(DATA_FILE, bak); console.error('Corrupt data file backed up to', bak); } catch {}
 } }
-for (const k of ['users','threads','notifs']) if (!db[k] || typeof db[k] !== 'object') db[k] = {};
-for (const k of ['stories','reports','intros','tombstones']) if (!Array.isArray(db[k])) db[k] = [];
-const save = () => { const t = DATA_FILE + '.tmp'; fs.writeFileSync(t, JSON.stringify(db)); fs.renameSync(t, DATA_FILE); };
+function normalizeDb() {
+  for (const k of ['users','threads','notifs']) if (!db[k] || typeof db[k] !== 'object') db[k] = {};
+  for (const k of ['stories','reports','intros','tombstones']) if (!Array.isArray(db[k])) db[k] = [];
+}
+normalizeDb();
+// Cloudflare D1 persistence: HIDDENCRUSH_CLOUDFLARE_ACCOUNT_ID /
+// HIDDENCRUSH_CLOUDFLARE_API_TOKEN / HIDDENCRUSH_D1_DATABASE_ID (shared
+// CLOUDFLARE_* / D1_DATABASE_ID names accepted as fallback). Whole db
+// JSON in kv_store['db'], debounced; local file stays as fallback.
+const d1 = createD1Store({ prefix: 'HIDDENCRUSH' });
+const save = () => { db._savedAt = Date.now();
+  const t = DATA_FILE + '.tmp'; fs.writeFileSync(t, JSON.stringify(db)); fs.renameSync(t, DATA_FILE);
+  d1.scheduleSave(() => db); };
 const id = () => crypto.randomBytes(9).toString('hex');
 const now = () => Date.now();
 const hash = (s, salt) => crypto.scryptSync(s, salt, 32).toString('hex');
@@ -573,7 +584,7 @@ const adminOk=(b,req)=>{const t=String((req&&req.headers['x-admin-token'])||'');
   return want.length>=24&&t.length===want.length&&crypto.timingSafeEqual(Buffer.from(t),Buffer.from(want));};
 const routes = {
   'GET /health': () => ({ ok: true, service: 'hiddencrush', version: VERSION, billingEnabled: BILLING_ENABLED, adultOnly: true, fcmConfigured: FCM.configured, fcmProjectId: FCM.projectId || null,
-    persistence: process.env.HIDDENCRUSH_PERSISTENT === '1' ? 'persistent' : 'ephemeral-free-tier',
+    persistence: d1.configured ? 'cloudflare-d1' : process.env.HIDDENCRUSH_PERSISTENT === '1' ? 'persistent' : 'ephemeral-free-tier',
     moderationQueue: true, moderationWebhook: /^https:\/\//.test(process.env.MODERATION_WEBHOOK_URL || ''),
     translation: 'simplytranslate+mymemory-free' }),
   'GET /plans': () => PLANS,
@@ -1222,5 +1233,22 @@ const server = http.createServer((req, res) => {
     }
   });
 });
-if (require.main === module) server.listen(PORT, () => console.log('HiddenCrush on :' + PORT));
-module.exports = { server, filterText, PLANS, validMedia, validGifUrl, validLocation, cleanFileName, FILE_EXTS, STICKERS, REACTIONS, SWIPE_LIMIT, SWIPE_WINDOW_MS, loadFcmConfig };
+async function restoreDb() {
+  const fromD1 = await d1.load();
+  if (fromD1 && fromD1.users && (fromD1._savedAt || 0) >= (db._savedAt || 0)) {
+    db = fromD1; normalizeDb();
+    console.log('HiddenCrush DB restored from Cloudflare D1');
+    return true;
+  }
+  // First D1 enable / local newer: migrate the current snapshot up.
+  if (d1.configured && Object.keys(db.users).length) d1.scheduleSave(() => db);
+  return false;
+}
+if (require.main === module) restoreDb().then(() => {
+  server.listen(PORT, () => console.log('HiddenCrush on :' + PORT +
+    (d1.configured ? ' (persistent Cloudflare D1 on)' : ' (local file DB — ephemeral on Render)')));
+  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () =>
+    Promise.race([d1.flush(), new Promise(r => setTimeout(r, 5000))])
+      .finally(() => process.exit(0)));
+});
+module.exports = { server, d1, filterText, PLANS, validMedia, validGifUrl, validLocation, cleanFileName, FILE_EXTS, STICKERS, REACTIONS, SWIPE_LIMIT, SWIPE_WINDOW_MS, loadFcmConfig };
