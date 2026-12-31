@@ -7,10 +7,71 @@
 'use strict';
 const http = require('http'), fs = require('fs'), path = require('path');
 const crypto = require('crypto');
+const GIF_PACK = require('./gif-pack'); // embedded base64 reaction GIFs
 
 const PORT = process.env.PORT || 8788;
 const DATA_FILE = process.env.HIDDENCRUSH_DATA || path.join(__dirname, 'data.json');
 const BILLING_ENABLED = process.env.PLAY_BILLING_ENABLED === '1';
+
+// FCM HTTP v1 (Firebase project whisper-da51f, app app.hiddencrush.dating —
+// app must be added in the Firebase console, see android/fcm/README.md).
+// Credentials, in order: FIREBASE_SERVICE_ACCOUNT_JSON env (raw JSON or
+// base64), else Render secret file /etc/secrets/firebase-service-account.json
+// (override: FIREBASE_SERVICE_ACCOUNT_FILE). Project: FIREBASE_PROJECT_ID
+// env, else the service account's project_id. No credential is ever
+// logged/returned; GET /health reports only fcmConfigured/fcmProjectId.
+function loadFcmConfig(env = process.env) {
+  let sa = null;
+  const raw = env.FIREBASE_SERVICE_ACCOUNT_JSON || '';
+  try {
+    if (raw) sa = JSON.parse(raw.trim().startsWith('{') ? raw : Buffer.from(raw, 'base64').toString('utf8'));
+    else sa = JSON.parse(fs.readFileSync(env.FIREBASE_SERVICE_ACCOUNT_FILE || '/etc/secrets/firebase-service-account.json', 'utf8'));
+  } catch { sa = null; }
+  const projectId = env.FIREBASE_PROJECT_ID || (sa && sa.project_id) || '';
+  return { projectId, serviceAccount: sa,
+    configured: Boolean(projectId && sa && sa.client_email && sa.private_key) };
+}
+const FCM = loadFcmConfig();
+let _fcmTok = null;
+async function fcmAccessToken() {
+  if (_fcmTok && _fcmTok.exp > Date.now() + 60000) return _fcmTok.t;
+  const sa = FCM.serviceAccount;
+  const b64 = o => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const nowS = Math.floor(Date.now() / 1000);
+  const unsigned = b64({ alg: 'RS256', typ: 'JWT' }) + '.' + b64({
+    iss: sa.client_email, scope: 'https://www.googleapis.com/auth/firebase.messaging',
+    aud: 'https://oauth2.googleapis.com/token', iat: nowS, exp: nowS + 3600 });
+  const sig = crypto.sign('RSA-SHA256', Buffer.from(unsigned), sa.private_key).toString('base64url');
+  const r = await fetch('https://oauth2.googleapis.com/token', { method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion: unsigned + '.' + sig }) });
+  if (!r.ok) throw new Error('oauth ' + r.status);
+  const j = await r.json();
+  _fcmTok = { t: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000 };
+  return j.access_token;
+}
+// Discreet push: lock screen never shows who/what (dating app) — generic
+// text only, details stay inside the app. No-op until FCM is configured.
+async function sendFcm(userId, type) {
+  const u = db.users[userId];
+  if (!FCM.configured || !u || !u.fcmToken) return;
+  try {
+    const token = await fcmAccessToken();
+    const r = await fetch(`https://fcm.googleapis.com/v1/projects/${FCM.projectId}/messages:send`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: { token: u.fcmToken,
+        notification: { title: 'HiddenCrush', body: 'لديك إشعار جديد ❤ افتح التطبيق لعرضه.' },
+        data: { type: String(type || 'info') },
+        android: { priority: 'HIGH',
+          notification: { channel_id: 'hiddencrush' } } } }),
+    });
+    if (r.status === 404 || r.status === 400) { u.fcmToken = null; save(); }
+    else if (!r.ok) { const j = await r.json().catch(() => ({}));
+      if (j && j.error && (j.error.status === 'UNREGISTERED' || j.error.status === 'INVALID_ARGUMENT')) { u.fcmToken = null; save(); } }
+  } catch {}
+}
 
 // Placeholder pricing, close to market / HiGhost-Whisper range (SAR).
 // Not live: Play products do not exist yet, billing endpoint stays locked.
@@ -187,6 +248,7 @@ function notify(userId, text, type, fromId) {
         ((type !== 'message' && type !== 'reaction') || !n.read))) return;
   arr.push({ id: id(), text, type: type || 'info', fromId: fromId || null, at: now(), read: false });
   if (arr.length > 100) arr.splice(0, arr.length - 100);
+  sendFcm(userId, type); // respects prefs + dedupe above; no-op unconfigured
 }
 const cleanList = (v, max, len) => [...new Set((Array.isArray(v) ? v : String(v || '').split(','))
   .map(s => String(s).trim().replace(/^#/, '').slice(0, len)).filter(Boolean))].slice(0, max);
@@ -470,7 +532,7 @@ const adminOk=(b,req)=>{const t=String((req&&req.headers['x-admin-token'])||'');
   const want=process.env.ADMIN_TOKEN||'';
   return want.length>=24&&t.length===want.length&&crypto.timingSafeEqual(Buffer.from(t),Buffer.from(want));};
 const routes = {
-  'GET /health': () => ({ ok: true, service: 'hiddencrush', billingEnabled: BILLING_ENABLED, adultOnly: true }),
+  'GET /health': () => ({ ok: true, service: 'hiddencrush', billingEnabled: BILLING_ENABLED, adultOnly: true, fcmConfigured: FCM.configured, fcmProjectId: FCM.projectId || null }),
   'GET /plans': () => PLANS,
 
   'POST /auth/register': (b) => {
@@ -514,7 +576,7 @@ const routes = {
     if (b.remove === true || b.token === null) { u.fcmToken = null; save(); return { ok: true, removed: true }; }
     if (typeof b.token !== 'string' || b.token.length < 20 || b.token.length > 4096 || /\s/.test(b.token))
       throw [400, 'رمز إشعارات غير صالح.'];
-    u.fcmToken = b.token; save(); return { ok: true, configured: false };
+    u.fcmToken = b.token; save(); return { ok: true, configured: FCM.configured };
   },
 
   'GET /profile': (b, u) => ({ user: selfView(u), swipe: swipeState(u),
@@ -1023,6 +1085,11 @@ const server = http.createServer((req, res) => {
     if (fs.existsSync(f) && types[path.extname(name)]) {
       res.writeHead(200, { 'Content-Type': types[path.extname(name)], ...SEC });
       return res.end(fs.readFileSync(f)); }
+    // Binary GIFs cannot ride the text-only snapshot push, so the reaction
+    // pack is embedded as base64 and served from memory when no file exists.
+    if (Object.hasOwn(GIF_PACK, name)) {
+      res.writeHead(200, { 'Content-Type': 'image/gif', ...SEC });
+      return res.end(Buffer.from(GIF_PACK[name], 'base64')); }
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', ...SEC });
     return res.end('not found');
   }
@@ -1070,4 +1137,4 @@ const server = http.createServer((req, res) => {
   });
 });
 if (require.main === module) server.listen(PORT, () => console.log('HiddenCrush on :' + PORT));
-module.exports = { server, filterText, PLANS, validMedia, validLocation, cleanFileName, FILE_EXTS, STICKERS, REACTIONS, SWIPE_LIMIT, SWIPE_WINDOW_MS };
+module.exports = { server, filterText, PLANS, validMedia, validLocation, cleanFileName, FILE_EXTS, STICKERS, REACTIONS, SWIPE_LIMIT, SWIPE_WINDOW_MS, loadFcmConfig };

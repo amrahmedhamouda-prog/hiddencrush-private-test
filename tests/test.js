@@ -587,8 +587,16 @@ async function main() {
     ok('swipe+intro+superlike UI text',bundle.includes('Super Like')&&bundle.includes('سوايب'));
     ok('chat media UI bundle',bundle.includes('getCurrentPosition')&&bundle.includes('openstreetmap.org'));
     ok('login addition for returning users',bundle.includes('تسجيل الدخول'));
-    const gifRes=await fetch(base+'/assets/heart-34c0jr1f.gif');
-    ok('space gif assets served',gifRes.status===200);
+    const gifNames=['heart-34c0jr1f','laugh-edssdbvk','wave-kt536am8','applause-5zkvtcvc',
+      'coffee-gabhvwnc','fire-0zz1g2n0','star-vf79ayg2','flower-v66cye16'];
+    let gifsOk=true;
+    for(const n of gifNames){
+      const r=await fetch(base+'/assets/'+n+'.gif');
+      const buf=Buffer.from(await r.arrayBuffer());
+      if(r.status!==200||!(r.headers.get('content-type')||'').startsWith('image/gif')||
+        buf.slice(0,6).toString()!=='GIF89a'||buf.length<5000) gifsOk=false;
+    }
+    ok('all 8 reaction gifs served image/gif GIF89a',gifsOk);
     ok('no legacy simplified UI',!home.includes('tab-discover')&&!bundle.includes('emojiPanel'));
     console.log(`\n${passed} tests passed`);
   } finally { srv.kill(); }
