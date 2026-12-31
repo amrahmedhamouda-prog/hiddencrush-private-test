@@ -14,5 +14,22 @@ services:
         value: app.hiddencrush.dating
       # Data file on Render free tier is ephemeral; move to a persistent
       # disk / managed DB before any public launch.
+      # FCM HTTP v1 (Firebase project whisper-da51f). Provide the service
+      # account EITHER as this env var (raw JSON or base64) OR as a Render
+      # Secret File named firebase-service-account.json, which Render mounts
+      # at /etc/secrets/firebase-service-account.json (server reads both).
+      - key: FIREBASE_PROJECT_ID
+        value: whisper-da51f
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
       - key: HIDDENCRUSH_DATA
         value: /tmp/hiddencrush-data.json
+      # Moderation queue admin access (set a long random value in Render;
+      # without it /admin/* stays locked). Optional webhook gets report/
+      # media metadata only. TRANSLATE_EMAIL raises MyMemory free quota.
+      - key: ADMIN_TOKEN
+        sync: false
+      - key: MODERATION_WEBHOOK_URL
+        sync: false
+      - key: TRANSLATE_EMAIL
+        sync: false

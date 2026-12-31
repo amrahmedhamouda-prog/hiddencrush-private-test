@@ -11,6 +11,7 @@ const crypto = require('crypto');
 const PORT = process.env.PORT || 8788;
 const DATA_FILE = process.env.HIDDENCRUSH_DATA || path.join(__dirname, 'data.json');
 const BILLING_ENABLED = process.env.PLAY_BILLING_ENABLED === '1';
+const VERSION = '0.4.0';
 
 // FCM HTTP v1 (Firebase project whisper-da51f, app app.hiddencrush.dating —
 // app must be added in the Firebase console, see android/fcm/README.md).
@@ -74,16 +75,14 @@ async function sendFcm(userId, type) {
 
 // Placeholder pricing, close to market / HiGhost-Whisper range (SAR).
 // Not live: Play products do not exist yet, billing endpoint stays locked.
-const PLANS = {
-  currency: 'SAR', placeholder: true,
-  plus: { weekly: 54.99, monthly: 139.99, quarterly: 349.99, semiannual: 599.99 },
-  shuffleBoost: { short: 29.99, minutes30: 59.99 },
-  storyPromote: 24.99,
-  note: 'أسعار تجريبية. الاشتراكات غير مفعّلة بعد.',
-};
+// Plus is NOT available: no prices, no feature promises, no payment.
+// Only a notify-me interest flag exists until billing + features ship.
+const PLANS = { currency: 'SAR', available: false, placeholder: true,
+  plus: null, shuffleBoost: null, storyPromote: null,
+  note: 'Plus غير متاح بعد. لا دفع ولا اشتراك الآن.' };
 const GENDERS = ['male', 'female', 'other'];
 const INTENTS = ['any','serious','friendship','chat'];
-const NOTIF_TYPES = ['like','super_like','match','message','intro','story_reaction','reaction','swipes_exhausted','swipes_renewed'];
+const NOTIF_TYPES = ['like','super_like','match','message','intro','story_reaction','reaction','view','swipes_exhausted','swipes_renewed'];
 const DAILY_QUESTIONS=['ما خطتك المثالية لعطلة نهاية الأسبوع؟','ما الشيء الصغير الذي يجعل يومك أفضل؟','أين تريد السفر قريبًا؟','ما هوايتك التي لا تمل منها؟','قهوة أم شاي، ولماذا؟','ما الأغنية التي تعبر عنك هذه الأيام؟','ما أفضل نصيحة سمعتها عن العلاقات؟'];
 const dailyQuestion=()=>{const d=new Date(Date.now()+3*3600e3);const key=d.getUTCFullYear()+'-'+String(d.getUTCMonth()+1).padStart(2,'0')+'-'+String(d.getUTCDate()).padStart(2,'0');let h=0;for(const c of key)h=(h*31+c.charCodeAt(0))>>>0;return {key,question:DAILY_QUESTIONS[h%DAILY_QUESTIONS.length]};};
 const ICEBREAKERS=['لو فزت برحلة غدًا، أين تذهب؟','ما الشيء الذي تفتخر به مؤخرًا؟','ما فيلمك أو مسلسلك المفضل ولماذا؟','ما ألذ أكلة جربتها؟','لو كان لديك يوم حر تمامًا، كيف تقضيه؟','ما مهارة تتمنى تعلمها؟','ما المكان الذي تشعر فيه بالراحة؟'];
@@ -133,8 +132,32 @@ const cleanFileName = (name, media) => {
 };
 const validMedia = (kind, data) => {
   const m = MEDIA[kind];
-  return !!(m && typeof data === 'string' && data.length <= m.max && m.re.test(data));
+  if (!(m && typeof data === 'string' && data.length <= m.max && m.re.test(data))) return false;
+  // Magic-byte check: declared MIME must match actual bytes (anti-spoof).
+  try {
+    const head = Buffer.from(data.slice(data.indexOf(',') + 1, data.indexOf(',') + 25), 'base64');
+    const mime = data.slice(5).split(';')[0].toLowerCase();
+    const sig = {
+      'image/png': [0x89,0x50,0x4e,0x47], 'image/jpeg': [0xff,0xd8,0xff],
+      'image/gif': [0x47,0x49,0x46,0x38], 'application/pdf': [0x25,0x50,0x44,0x46],
+    }[mime];
+    if (sig && !sig.every((v, i) => head[i] === v)) return false;
+    if (mime === 'image/webp' && !(head.toString('ascii',0,4) === 'RIFF' && head.toString('ascii',8,12) === 'WEBP')) return false;
+    if (mime.endsWith('zip') || mime.includes('openxmlformats')) {
+      if (!(head[0] === 0x50 && head[1] === 0x4b)) return false; }
+  } catch { return false; }
+  return true;
 };
+// Moderation hook: optional webhook (metadata only, never media bytes).
+// Reports always land in the admin queue regardless of the hook.
+const mediaHash = data => data ? crypto.createHash('sha256').update(String(data)).digest('hex').slice(0, 32) : null;
+function moderationHook(event, meta) {
+  const url = process.env.MODERATION_WEBHOOK_URL || '';
+  if (!/^https:\/\//.test(url)) return;
+  fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json',
+    ...(process.env.MODERATION_WEBHOOK_SECRET ? { 'X-Moderation-Secret': process.env.MODERATION_WEBHOOK_SECRET } : {}) },
+    body: JSON.stringify({ event, at: Date.now(), ...meta }) }).catch(() => {});
+}
 // GIFs picked from the in-chat GifSnap picker are sent by URL reference
 // (no base64 copy). Only https media hosts we actually serve from the
 // picker are allowed, image path only, no credentials/query tricks.
@@ -167,6 +190,9 @@ const validLocation = loc => !!(loc && typeof loc === 'object' &&
   Number.isFinite(loc.lat) && Number.isFinite(loc.lng) &&
   loc.lat >= -90 && loc.lat <= 90 && loc.lng >= -180 && loc.lng <= 180);
 const round5 = n => Math.round(n * 1e5) / 1e5;
+// Approximate = snapped to a 0.01-degree grid (~1.1 km) on the server, so
+// the precise coordinates are never stored or returned.
+const snapApprox = n => Math.round(n * 100) / 100;
 
 // --- Content filter: Google Play UGC limit only (threats, hate, explicit
 // minors, personal data/phone, scam, explicit sexual solicitation). ---
@@ -306,8 +332,10 @@ function validateProfile(b, partial) {
     out.tags = cleanList(b.tags, 8, 24);
     for (const t of out.tags) { const bad = filterText(t); if (bad) throw [400, bad]; }
   }
-  if (b.interests !== undefined)
-    out.interests = cleanList(b.interests, 12, 24).filter(i => INTERESTS.includes(i) || INTEREST_LABELS.includes(i));
+  if (b.interests !== undefined) {
+    out.interests = cleanList(b.interests, 12, 24);
+    for (const i of out.interests) { const bad = filterText(i); if (bad) throw [400, bad]; }
+  }
   if (b.seeking !== undefined)
     out.seeking = GENDERS.includes(b.seeking) || b.seeking === 'any' ? b.seeking : 'any';
   if (b.intent !== undefined) out.intent = INTENTS.includes(b.intent) ? b.intent : 'any';
@@ -527,7 +555,7 @@ function exploreFilter(u, tile) {
       x.promptAnswer.key === dq.key && x.promptAnswer.choice === u.promptAnswer.choice); }
   if (typeof tile === 'string' && tile.startsWith('interest:')) {
     const i = tile.slice(9);
-    if (INTERESTS.includes(i) || INTEREST_LABELS.includes(i))
+    if (i && i.length <= 24 && !filterText(i))
       return x => (x.interests || []).some(v => canonInterest(v) === canonInterest(i));
   }
   return null;
@@ -544,7 +572,10 @@ const adminOk=(b,req)=>{const t=String((req&&req.headers['x-admin-token'])||'');
   const want=process.env.ADMIN_TOKEN||'';
   return want.length>=24&&t.length===want.length&&crypto.timingSafeEqual(Buffer.from(t),Buffer.from(want));};
 const routes = {
-  'GET /health': () => ({ ok: true, service: 'hiddencrush', billingEnabled: BILLING_ENABLED, adultOnly: true, fcmConfigured: FCM.configured, fcmProjectId: FCM.projectId || null }),
+  'GET /health': () => ({ ok: true, service: 'hiddencrush', version: VERSION, billingEnabled: BILLING_ENABLED, adultOnly: true, fcmConfigured: FCM.configured, fcmProjectId: FCM.projectId || null,
+    persistence: process.env.HIDDENCRUSH_PERSISTENT === '1' ? 'persistent' : 'ephemeral-free-tier',
+    moderationQueue: true, moderationWebhook: /^https:\/\//.test(process.env.MODERATION_WEBHOOK_URL || ''),
+    translation: 'mymemory-free' }),
   'GET /plans': () => PLANS,
 
   'POST /auth/register': (b) => {
@@ -656,7 +687,11 @@ const routes = {
     if (b.complete==='1') list=list.filter(completeProfile);
     if (b.withPhoto==='1') list=list.filter(x=>x.photo&&!x.photoBlur);
     list.sort((a, c) => compatibility(u,c).score-compatibility(u,a).score || c.createdAt - a.createdAt);
-    return { profiles: list.slice(0, 20).map(x => pubProfile(x, u)), swipe: swipeState(u) };
+    const blind = b.explore === 'blind';
+    return { profiles: list.slice(0, 20).map(x => { const p = pubProfile(x, u);
+      // Blind deck is blind on the SERVER: no photo/voice bytes leave it.
+      if (blind) { p.photo = null; p.photos = []; p.photoBlurred = true; p.voiceIntro = null; }
+      return p; }), swipe: swipeState(u) };
   },
   'POST /like': (b, u) => {
     const other = getUser(b.userId);
@@ -740,7 +775,7 @@ const routes = {
     const bad = filterText(text); if (bad) throw [400, bad];
     const badCtx=filterText(b.context||''); if(badCtx)throw [400,badCtx];
     if(b.storyId){const st=db.stories.find(x=>x.id===b.storyId);
-      if(!st||st.authorId!==other.id||st.at<=now()-864e5||((db.users[other.id].storyAudience||st.audience)==='matches'&&!matched(u.id,other.id)))
+      if(!st||st.authorId!==other.id||st.at<=now()-864e5||(st.audience==='matches'&&!matched(u.id,other.id)))
         throw [404,'القصة غير متاحة.'];}
     if (db.intros.some(x => x.from === u.id && x.to === other.id))
       throw [409, 'أرسلت رسالتك الوحيدة قبل التطابق بالفعل.'];
@@ -813,7 +848,10 @@ const routes = {
       if (!validLocation(b.location)) throw [400, 'موقع غير صالح.'];
       const label = String(b.location.label || '').trim().slice(0, 80);
       const badLabel = filterText(label); if (badLabel) throw [400, badLabel];
-      location = { lat: round5(b.location.lat), lng: round5(b.location.lng), label };
+      const precision = b.location.precision === 'precise' ? 'precise' : 'approximate';
+      location = precision === 'precise'
+        ? { lat: round5(b.location.lat), lng: round5(b.location.lng), label, precision }
+        : { lat: snapApprox(b.location.lat), lng: snapApprox(b.location.lng), label, precision };
     }
     let replyToId = null;
     if (b.replyToId !== undefined && b.replyToId !== null && b.replyToId !== '') {
@@ -826,7 +864,7 @@ const routes = {
       text: String(b.text || '').slice(0, 1000),
       media: MEDIA[kind] && !gifUrl ? b.media : null, gifUrl, stickerId, location, fileName, fileSize, replyToId,
       reactions: [], deletedFor: [], at: now() };
-    t.messages.push(msg);
+    t.messages.push(msg); if (msg.media || msg.gifUrl) moderationHook('media_message', { messageId: msg.id, from: u.id, kind, mediaHash: mediaHash(msg.media), gifUrl: msg.gifUrl || null });
     if (t.messages.length > 1000) t.messages = t.messages.slice(-1000);
     const what = kind === 'sticker' ? 'ملصق جديد من ' : kind === 'location' ? 'موقع جديد من '
       : kind === 'file' ? 'ملف جديد من '
@@ -914,7 +952,7 @@ if(!u.passes.includes(otherId))u.passes.push(otherId);
     db.stories = db.stories.filter(x => x.at > now() - 864e5);
     if (db.stories.length !== before) save();
     return { stories: db.stories
-      .filter(s => (((db.users[s.authorId]||{}).storyAudience||s.audience)!=='matches'||s.authorId===u.id||matched(u.id,s.authorId)) && !(db.users[s.authorId]||{}).suspended && !u.blocked.includes(s.authorId) && !(db.users[s.authorId] || { blocked: [] }).blocked.includes(u.id)
+      .filter(s => (s.audience!=='matches'||s.authorId===u.id||matched(u.id,s.authorId)) && !(db.users[s.authorId]||{}).suspended && !u.blocked.includes(s.authorId) && !(db.users[s.authorId] || { blocked: [] }).blocked.includes(u.id)
         && (s.authorId===u.id||!(db.users[s.authorId] || {}).paused) && !(u.reportedTargets || []).includes(s.id)
         && !(u.reportedTargets || []).includes(s.authorId))
       .slice(0, 100).map(s => { const m = maskWords(s.text,u,s.authorId===u.id);
@@ -923,7 +961,7 @@ if(!u.passes.includes(otherId))u.passes.push(otherId);
         image: s.image, views: s.views.length, textMasked: m.filtered,
         originalText: m.filtered ? s.text : null,
         reactions: s.reactions.map(r => ({ r: r.r, by: r.by })),
-        mine: s.authorId === u.id, audience:(db.users[s.authorId]||{}).storyAudience||s.audience||'all',
+        mine: s.authorId === u.id, audience:s.audience||'all',
         at: s.at, expiresAt: s.expiresAt || (s.at + 864e5) }; }) };
   },
   'POST /stories': (b, u) => {
@@ -934,22 +972,22 @@ if(!u.passes.includes(otherId))u.passes.push(otherId);
     if (!String(b.text || '').trim() && !b.image) throw [400, 'أضف نصًا أو صورة.'];
     const s = { id: id(), authorId: u.id, alias: u.alias,
       text: String(b.text || '').slice(0, 300), image: b.image || null,
-      views: [], reactions: [], audience:u.storyAudience||'all', at: now(), expiresAt: now() + 864e5 };
-    db.stories.unshift(s); save();
+      views: [], reactions: [], audience:['all','matches'].includes(b.audience)?b.audience:(u.storyAudience||'all'), at: now(), expiresAt: now() + 864e5 };
+    db.stories.unshift(s); save(); moderationHook('story_created', { storyId: s.id, authorId: u.id, hasImage: !!s.image, imageHash: mediaHash(s.image) });
     return { story: { id: s.id, authorId: u.id, alias: s.alias, text: s.text, image: s.image,
       views: 0, reactions: [], mine: true, at: s.at, expiresAt: s.expiresAt } };
   },
   'POST /stories/view': (b, u) => {
     const s = db.stories.find(x => x.id === b.storyId); if (!s) throw [404, 'غير موجود.'];
     if (s.at <= now() - 864e5) throw [400, 'انتهت القصة.'];
-    const author=db.users[s.authorId]; if(!author||author.suspended||author.paused&&s.authorId!==u.id||blockedEither(u.id, s.authorId)||(((author.storyAudience||s.audience)==='matches')&&s.authorId!==u.id&&!matched(u.id,s.authorId))) throw [403, 'غير متاح.'];
+    const author=db.users[s.authorId]; if(!author||author.suspended||author.paused&&s.authorId!==u.id||blockedEither(u.id, s.authorId)||(s.audience==='matches'&&s.authorId!==u.id&&!matched(u.id,s.authorId))) throw [403, 'غير متاح.'];
     if (s.authorId!==u.id&&!s.views.includes(u.id)) s.views.push(u.id);
     save(); return { views: s.views.length };
   },
   'POST /stories/react': (b, u) => {
     const s = db.stories.find(x => x.id === b.storyId); if (!s) throw [404, 'غير موجود.'];
     if (s.at <= now() - 864e5) throw [400, 'انتهت القصة.'];
-    const author=db.users[s.authorId]; if(!author||author.suspended||author.paused&&s.authorId!==u.id||blockedEither(u.id, s.authorId)||(((author.storyAudience||s.audience)==='matches')&&s.authorId!==u.id&&!matched(u.id,s.authorId))) throw [403, 'غير متاح.'];
+    const author=db.users[s.authorId]; if(!author||author.suspended||author.paused&&s.authorId!==u.id||blockedEither(u.id, s.authorId)||(s.audience==='matches'&&s.authorId!==u.id&&!matched(u.id,s.authorId))) throw [403, 'غير متاح.'];
     if (!['❤️','😂','😮','👏'].includes(b.reaction)) throw [400, 'تفاعل غير صالح.'];
     const prev = s.reactions.find(r => r.by === u.id);
     s.reactions = s.reactions.filter(r => r.by !== u.id);
@@ -979,13 +1017,14 @@ if(!u.passes.includes(otherId))u.passes.push(otherId);
     u.reportedTargets = u.reportedTargets || [];
     if (!u.reportedTargets.includes(b.targetId)) u.reportedTargets.push(b.targetId);
     if (!db.reports.some(r => r.by === u.id && r.targetId === b.targetId)){
-      const snap=b.kind==='story'&&story?{alias:story.alias,text:story.text,authorId:story.authorId}
+      const snap=b.kind==='story'&&story?{alias:story.alias,text:story.text,authorId:story.authorId,hasImage:!!story.image,imageHash:mediaHash(story.image)}
         :b.kind==='user'?{alias:(getUser(b.targetId)||{}).alias}
         :b.kind==='message'?(()=>{const mm=msgThread.messages.find(m=>m.id===b.targetId)||{};
-          return {text:mm.text||'',fromId:mm.from,kind:mm.kind,stickerId:mm.stickerId||null,fileName:mm.fileName||null};})()
+          return {text:mm.text||'',fromId:mm.from,kind:mm.kind,stickerId:mm.stickerId||null,fileName:mm.fileName||null,gifUrl:mm.gifUrl||null,hasMedia:!!mm.media,mediaHash:mediaHash(mm.media)};})()
         :{members:(thread?thread.members:[])};
       db.reports.push({ id: id(), by: u.id, kind: b.kind, targetId: b.targetId, snapshot:snap,
-        reason: String(b.reason || '').slice(0, 300), at: now(), status:'open' });}
+        reason: String(b.reason || '').slice(0, 300), at: now(), status:'open' });
+      moderationHook('report_created', { kind: b.kind, targetId: b.targetId, by: u.id });}
     // No auto-delete: reports queue for human review (brigading-proof).
     save(); return { ok: true, message: 'تم الإبلاغ. شكرًا لك.' };
   },
@@ -1030,7 +1069,10 @@ if(!u.passes.includes(otherId))u.passes.push(otherId);
   'POST /delete-my-data': (b, u) => { deleteUser(u); return { ok: true, message: 'تم حذف بياناتك.' }; },
 
   'GET /admin/reports': (b,u,req) => { if(!adminOk(b,req))throw [403,'غير مصرح.'];
-    return {reports:db.reports.slice().reverse().slice(0,200)}; },
+    const open = db.reports.filter(r => r.status === 'open');
+    return { queue: { open: open.length, total: db.reports.length,
+      byKind: open.reduce((a, r) => (a[r.kind] = (a[r.kind] || 0) + 1, a), {}) },
+      reports: db.reports.slice().reverse().slice(0,200) }; },
   'POST /admin/action': (b,u,req) => { if(!adminOk(b,req))throw [403,'غير مصرح.'];
     const r=db.reports.find(x=>x.id===b.reportId); if(!r)throw [404,'غير موجود.'];
     if(b.action==='dismiss'){r.status='dismissed';}
@@ -1065,6 +1107,28 @@ if(!u.passes.includes(otherId))u.passes.push(otherId);
     const got = Buffer.from(hash(String(b.code || '').toUpperCase(), u.salt));
     const want = Buffer.from(u.recoveryHash || '0'.repeat(64));
     return { ok: true, valid: got.length === want.length && crypto.timingSafeEqual(got, want) }; },
+  'POST /translate': async (b, u) => {
+    const text = String(b.text || '').trim().slice(0, 500);
+    const target = /^[a-z]{2,3}(-[a-z]{2})?$/i.test(String(b.target || '')) ? String(b.target).toLowerCase() : 'ar';
+    if (!text) throw [400, 'لا نص للترجمة.'];
+    const key = target + ':' + text;
+    global.__tr = global.__tr || new Map();
+    if (global.__tr.has(key)) return { translated: global.__tr.get(key), cached: true };
+    const email = process.env.TRANSLATE_EMAIL ? '&de=' + encodeURIComponent(process.env.TRANSLATE_EMAIL) : '';
+    let j = null;
+    try {
+      const r = await fetch('https://api.mymemory.translated.net/get?q=' + encodeURIComponent(text) +
+        '&langpair=' + encodeURIComponent('autodetect|' + target) + email,
+        { signal: AbortSignal.timeout(10000) });
+      j = await r.json().catch(() => null);
+    } catch { j = null; }
+    const out = j && j.responseData && j.responseData.translatedText;
+    if (!out || /MYMEMORY WARNING|INVALID|QUERY LENGTH/i.test(out))
+      throw [503, 'الترجمة غير متاحة الآن (حد الخدمة المجانية). حاول لاحقًا.'];
+    if (global.__tr.size > 500) global.__tr.clear();
+    global.__tr.set(key, out);
+    return { translated: out, provider: 'MyMemory' };
+  },
   'POST /plus-interest': (b, u) => { u.plusInterest = true;
     u.plusPlan = String(b.plan || '').slice(0, 40); save(); return { ok: true }; },
   'POST /daily-prompt': (b, u) => { const choice = b.choice === 1 ? 1 : b.choice === 0 ? 0 : null;

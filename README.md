@@ -1,11 +1,10 @@
 # HiddenCrush (18+ dating, private build)
 
 Zero-dependency Node server (Whisper pattern) + WebView Android wrapper.
-Package `app.hiddencrush.dating`, version 0.2.0 (code 2). **Not deployed, not
-published, no payment.** Billing endpoint locked (503); Plus prices are
-placeholders (SAR): Plus weekly 54.99 / monthly 139.99 / 3 months 349.99 /
-6 months 599.99; Shuffle Boost 29.99 short / 59.99 for 30 min; Story Promote 24.99
-(per research-2026-12-30.md).
+Package `app.hiddencrush.dating`, version 0.4.0 (code 5). **Private test on
+Render (hiddencrush-private-test.onrender.com), not published, no payment.**
+Billing endpoint locked (503); Plus is in development — no prices, no feature
+promises, notify-me interest only (2026-12-31 truthfulness fix).
 Name: HiddenCrush, chosen by Amr 2026-12-30. **Conflict note (web check
 2026-12-30): 'Hidden Crush' was a floral/romance gift service in 2012
 (hiddencrush.com press releases); no current dating app with this exact
@@ -65,7 +64,10 @@ scam/money requests, explicit sexual solicitation), Languages settings
 (famous first; ar/en UI text, others saved pending translation).
 
 ## Gaps before launch
-- Deploy decision + persistent storage (Render free data file is ephemeral) — P0.
+- Persistent storage — P0 LIMIT: Render free tier disk is ephemeral (/tmp);
+  data is lost on redeploy/restart. No free persistent DB is configured
+  (needs an external free DB account + env vars, or a paid Render disk).
+  /health reports persistence: ephemeral-free-tier until then.
 - Location: shared only when the user taps 📍 and confirms (never automatic,
   no background tracking); Android asks the runtime location permission on
   that tap (second tap after granting). Play data-safety must declare

@@ -42,7 +42,7 @@ ok('gifUrl rejects evil hosts/schemes/paths', !validGifUrl('https://evil.com/x.g
   !validGifUrl('https://user:pass@media.gifsnap.com/a.gif') &&
   !validGifUrl('data:image/gif;base64,R0lGODlh') && !validGifUrl(null) &&
   !validGifUrl('https://media.gifsnap.com/' + 'a'.repeat(600) + '.gif'));
-ok('plans placeholder SAR', PLANS.placeholder && PLANS.currency === 'SAR' && PLANS.plus.weekly === 54.99 && PLANS.plus.monthly === 139.99 && PLANS.plus.quarterly === 349.99 && PLANS.plus.semiannual === 599.99 && PLANS.shuffleBoost.short === 29.99 && PLANS.shuffleBoost.minutes30 === 59.99 && PLANS.storyPromote === 24.99);
+ok('plus truthful: unavailable, no prices/promises', PLANS.available === false && PLANS.plus === null && PLANS.shuffleBoost === null && PLANS.storyPromote === null);
 
 async function main() {
   const data = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'hiddencrush-')), 'data.json');
@@ -81,7 +81,7 @@ async function main() {
     [s, j] = await call('/auth/register', { adult: true, alias: 'نور', age: 28, gender: 'female',
       seeking: 'male', bio: 'أحب السفر', tags: ['قهوة'], interests: ['travel', 'music', 'bogus'] });
     ok('register A', s === 200 && j.token && j.recoveryCode);
-    const A = j; ok('unknown interest dropped', A.user.interests.length === 2);
+    const A = j; ok('custom interest kept (not deleted)', A.user.interests.length === 3 && A.user.interests.includes('bogus'));
     [s] = await call('/auth/register', { adult: true, alias: 'نور', age: 30, gender: 'male' });
     ok('duplicate alias 409', s === 409);
     [s, j] = await call('/auth/register', { adult: true, alias: 'عمر', age: 31, gender: 'male',
@@ -287,8 +287,8 @@ async function main() {
       !j.profiles.some(p => p.alias === 'ريم'));
     [s] = await call('/discover?explore=bogus', null, H.token);
     ok('explore unknown tile 400', s === 400);
-    [s] = await call('/discover?explore=interest:bogus', null, H.token);
-    ok('explore unknown interest 400', s === 400);
+    [s, j] = await call('/discover?explore=interest:bogus', null, H.token);
+    ok('explore custom interest deck ok (empty)', s === 200 && Array.isArray(j.profiles));
     await call('/profile', { freeTonight: false }, I.token);
     [s, j] = await call('/discover?explore=free_tonight', null, H.token);
     ok('free tonight opt-out removes from tile', !j.profiles.some(p => p.alias === 'ريم'));
@@ -407,7 +407,7 @@ async function main() {
     [s]=await call('/threads/message',{threadId:ctid,kind:'sticker',stickerId:'heart',text:'رقمي 05551234567'},T1.token);
     ok('sticker caption filtered',s===400);
     [s,j]=await call('/threads/message',{threadId:ctid,kind:'location',
-      location:{lat:21.422512345,lng:39.826198765,label:'قرب الحرم'}},T2.token);
+      location:{lat:21.422512345,lng:39.826198765,label:'قرب الحرم',precision:'precise'}},T2.token);
     const locMsg=j.messageId; const loc=j.thread.messages.at(-1);
     ok('location sent + rounded + label',s===200&&loc.kind==='location'&&
       loc.location.lat===21.42251&&loc.location.lng===39.8262&&loc.location.label==='قرب الحرم'&&loc.media===null);
@@ -531,7 +531,7 @@ async function main() {
 
     // Space-UI adapter support endpoints (2026-12-31 original-UI port).
     const Sx1=(await call('/auth/register',{adult:true,alias:'هند الأصلية',age:26,gender:'female',seeking:'male',interests:['سفر','قهوة مختصة','bogus']}))[1];
-    ok('space interest labels accepted, unknown dropped',Sx1.user.interests.length===2);
+    ok('space labels + custom interest accepted',Sx1.user.interests.length===3);
     const Sx2=(await call('/auth/register',{adult:true,alias:'كريم الأصلي',age:31,gender:'male',seeking:'female',interests:['travel']}))[1];
     [s,j]=await call('/discover',null,Sx1.token);
     const sxCard=j.profiles.find(x=>x.id===Sx2.user.id);
@@ -592,6 +592,59 @@ async function main() {
     [s,j]=await call('/matches',null,Sx2.token);
     ok('gif intro base64 delivered',j.intros.some(x=>x.kind==='gif'&&x.media===gif));
 
+    // --- 2026-12-31 review fixes ---
+    const F1=(await call('/auth/register',{adult:true,alias:'فارس إصلاح',age:31,gender:'male',seeking:'female',interests:['ركوب الخيل']}))[1];
+    ok('custom interest survives register',F1.user.interests.includes('ركوب الخيل'));
+    [s,j]=await call('/profile',{freeTonight:true},F1.token);
+    ok('available-tonight toggle on',s===200&&j.user.freeTonight===true);
+    [s,j]=await call('/profile',{freeTonight:false},F1.token);
+    ok('available-tonight toggle off',s===200&&j.user.freeTonight===false);
+    const F2=(await call('/auth/register',{adult:true,alias:'نور إصلاح',age:29,gender:'female',seeking:'male'}))[1];
+    // per-story audience: profile=all but story=matches must stay hidden
+    await call('/profile',{storyAudience:'all'},F1.token);
+    [s,j]=await call('/stories',{text:'للتطابقات فقط',audience:'matches'},F1.token);
+    const audStory=j.story.id;
+    [s,j]=await call('/stories',null,F2.token);
+    ok('per-story matches audience enforced in list',!j.stories.some(x=>x.id===audStory));
+    [s]=await call('/stories/view',{storyId:audStory},F2.token);
+    ok('per-story matches audience enforced on view',s===403);
+    [s]=await call('/stories/react',{storyId:audStory,reaction:'❤️'},F2.token);
+    ok('per-story matches audience enforced on react',s===403);
+    // blind tile server-blind
+    const pngB='data:image/png;base64,iVBORw0KGgo=';
+    await call('/profile',{photos:[pngB]},F2.token);
+    [s,j]=await call('/discover?explore=blind',null,F1.token);
+    const blindP=j.profiles.find(x=>x.id===F2.user.id);
+    ok('blind tile: no photo bytes from server',!!blindP&&blindP.photo===null&&
+      blindP.photos.length===0&&blindP.voiceIntro===null);
+    // approximate location snapped server-side; precise kept only if chosen
+    await call('/like',{userId:F2.user.id},F1.token);
+    [s,j]=await call('/like',{userId:F1.user.id},F2.token);
+    const ftid=j.threadId;
+    [s,j]=await call('/threads/message',{threadId:ftid,kind:'location',
+      location:{lat:21.422512345,lng:39.826198765,precision:'approximate'}},F1.token);
+    const approx=j.thread.messages.at(-1).location;
+    ok('approximate location snapped ~1km server-side',s===200&&approx.lat===21.42&&
+      approx.lng===39.83&&approx.precision==='approximate');
+    [s,j]=await call('/threads/message',{threadId:ftid,kind:'text',text:'مرحبا'},F2.token);
+    const repMsg=j.messageId;
+    [s]=await call('/report',{kind:'message',targetId:repMsg,reason:'test'},F1.token);
+    ok('report message accepted',s===200);
+    [s,j]=await call('/stories',{text:'قصة للبلاغ',audience:'all'},F2.token);
+    [s]=await call('/report',{kind:'story',targetId:j.story.id,reason:'test'},F1.token);
+    ok('report story accepted',s===200);
+    [s,j]=await call('/settings/notifications',{view:false,swipes_exhausted:false},F1.token);
+    ok('notification prefs view+exhausted saved',s===200&&j.notifPrefs.view===false&&
+      j.notifPrefs.swipes_exhausted===false);
+    [s]=await call('/translate',{text:'',target:'ar'},F1.token);
+    ok('translate empty rejected',s===400);
+    [s,j]=await call('/health',null,null);
+    ok('health version+persistence truth',j.version==='0.4.0'&&
+      j.persistence==='ephemeral-free-tier'&&j.moderationQueue===true);
+    [s]=await call('/threads/message',{threadId:ftid,kind:'image',
+      media:'data:image/png;base64,R0lGODlh'},F1.token);
+    ok('media magic-byte spoof rejected (gif bytes as png)',s===400);
+
     const home = await (await fetch(base + '/')).text();
     const jsName=(home.match(/assets\/(index-[^"]+\.js)/)||[])[1];
     const cssName=(home.match(/assets\/(index-[^"]+\.css)/)||[])[1];
@@ -607,8 +660,12 @@ async function main() {
     ok('languages dropdown famous-first',bundle.includes('العربية')&&bundle.includes('English')&&
       bundle.indexOf('العربية')<bundle.indexOf('Français'));
     ok('themes violet+emerald present',css.includes('[data-theme="violet"]')||css.includes('data-theme=violet'));
-    ok('plus prices in UI',bundle.includes('54.99')&&bundle.includes('139.99')&&
-      bundle.includes('349.99')&&bundle.includes('599.99'));
+    ok('plus truthful in UI: no prices, planned note',!bundle.includes('54.99')&&
+      !bundle.includes('599.99')&&bundle.includes('قيد التطوير'));
+    ok('legal links + report message/story in bundle',bundle.includes('/privacy')&&
+      bundle.includes('/child-safety')&&bundle.includes('إبلاغ عن الرسالة')&&
+      bundle.includes('إبلاغ عن القصة'));
+    ok('languages partial truth in bundle',bundle.includes('ترجمة جزئية'));
     ok('swipe+intro+superlike UI text',bundle.includes('Super Like')&&bundle.includes('سوايب'));
     ok('chat media UI bundle',bundle.includes('getCurrentPosition')&&bundle.includes('openstreetmap.org'));
     ok('login addition for returning users',bundle.includes('تسجيل الدخول'));
